@@ -50,6 +50,19 @@ CONNECT_BASE = os.environ.get(
     "GARENA_CONNECT_URL", "https://100067.connect.garena.com"
 ).rstrip("/")
 
+# সম্ভাব্য Craftland Follow এন্ডপয়েন্টগুলো
+CANDIDATE_ENDPOINTS = [
+    "/Follow",
+    "/FollowCraftlandCreator",
+    "/WorkshopFollow",
+    "/CraftlandFollow",
+    "/FollowCreator",
+    "/Workshop/Follow",
+    "/FollowProfile",
+    "/FollowUser",
+    "/FollowWorkshopCreator",
+]
+
 
 def get_config(region):
     return REGION_CONFIG.get((region or "ind").lower(), DEFAULT_CONFIG)
@@ -60,11 +73,18 @@ def encrypt_payload(data: bytes) -> bytes:
     return cipher.encrypt(pad(data, AES.block_size))
 
 
-def build_target_req(target_id: int) -> bytes:
-    return create_proto({str(FOLLOW_REQ_TARGET_FIELD): int(target_id)})
+def build_candidate_payloads(target_id: int):
+    tid = int(target_id)
+    return [
+        ("field1_int", create_proto({1: tid})),
+        ("field1_2_int", create_proto({1: tid, 2: 1})),
+        ("field2_int", create_proto({2: tid})),
+        ("field1_str", create_proto({1: str(tid)})),
+        ("nested_1_1", create_proto({1: {1: tid}})),
+    ]
 
 
-def parse_follow_response(data: bytes):
+def parse_response_strict(data: bytes):
     if not data:
         return False, "empty_response"
 
@@ -72,16 +92,21 @@ def parse_follow_response(data: bytes):
         d = decode_protobuf(data, raw_fields=set())
         account_bot.log(f"[DECODED] {d}")
 
+        # সফল হলে field 1 = 1 বা True আসে
         if FOLLOW_RES_SUCCESS_FIELD in d:
             val = d[FOLLOW_RES_SUCCESS_FIELD]
             if isinstance(val, list):
                 val = val[0] if val else None
             if val in (1, True, b"\x01", "1"):
                 return True, "Success"
+            # field 1 থাকলেও error text থাকতে পারে
+            if 5 in d:
+                return False, f"field5={d.get(5)}"
             return False, f"rejected_field1={val}"
 
-        if 2 in d:
-            return False, f"error_field2={d.get(2)} text={d.get(5, '')}"
+        # error response
+        if 2 in d or 5 in d:
+            return False, f"code={d.get(2)} sub={d.get(3)} msg={d.get(5)}"
 
         return False, f"unknown_response={d}"
     except Exception as e:
@@ -103,7 +128,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not access_token or not open_id:
         return False, "token:grant failed"
 
-    # 2) MajorRegister (400 হলে উপেক্ষা করুন)
+    # 2) MajorRegister (already registered হলে 400 আসবে — ignore)
     gc = account_bot.GarenaClient()
     lang = account_bot.Config.REGION_LANG.get(region, "en")
     try:
@@ -180,8 +205,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     except Exception as e:
         account_bot.log(f"[NEWBIE_WARN] {e}")
 
-    # 7) /Follow রিকোয়েস্ট
-    encrypted = encrypt_payload(build_target_req(target_id))
+    # Headers
     headers = {
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*",
@@ -194,32 +218,52 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
         "X-Unity-Version": "2018.4.12f1",
     }
 
-    url = f"{server_url.rstrip('/')}/Follow"
-    try:
-        resp = requests.post(url, headers=headers, data=encrypted, timeout=20)
-    except Exception as e:
-        return False, f"Network: {e}"
+    payloads = build_candidate_payloads(target_id)
+    last_error = "all_attempts_failed"
 
-    hex_body = resp.content.hex()
-    account_bot.log(
-        f"[FOLLOW_HTTP] uid={uid} target={target_id} "
-        f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
-    )
+    # 7) সব সম্ভাব্য endpoint + payload ট্রাই
+    for ep in CANDIDATE_ENDPOINTS:
+        url = f"{server_url.rstrip('/')}{ep}"
 
-    if resp.status_code != 200:
-        return False, f"HTTP {resp.status_code}"
+        # প্রতিটি endpoint-এ প্রথমে সবচেয়ে সম্ভাব্য payload.field1_int দিব,
+        # আর /Follow হলে সব payload ট্রাই করব
+        payloads_to_try = payloads if ep == "/Follow" else payloads[:1]
 
-    ok, msg = parse_follow_response(resp.content)
-    if ok:
-        return True, "Follow Success"
+        for pname, proto_bytes in payloads_to_try:
+            encrypted = encrypt_payload(proto_bytes)
+            try:
+                resp = requests.post(url, headers=headers, data=encrypted, timeout=15)
+            except Exception as e:
+                account_bot.log(f"[TRY_ERR] {ep} {pname} err={e}")
+                last_error = f"{ep}: {e}"
+                continue
 
-    if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
-        return False, (
-            "BR_WORKSHOP_INSUFFICIENT_MAPS: টার্গেট UID-এর Craftland-এ পর্যাপ্ত ম্যাপ নেই। "
-            "যে প্লেয়ারের অন্তত ৩টি পাবলিশড ম্যাপ আছে এমন UID দিন।"
-        )
+            hex_body = resp.content.hex()
+            account_bot.log(
+                f"[TRY] ep={ep} payload={pname} uid={uid} target={target_id} "
+                f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
+            )
 
-    return False, f"Follow failed: {msg}"
+            if resp.status_code == 404:
+                account_bot.log(f"[TRY_404] {ep} not found")
+                break
+
+            if resp.status_code == 200:
+                ok, msg = parse_response_strict(resp.content)
+                if ok:
+                    account_bot.log(f"[SUCCESS_EP] {ep} payload={pname} uid={uid} target={target_id}")
+                    return True, f"Success via {ep} ({pname})"
+
+                last_error = f"{ep} ({pname}) -> {msg}"
+
+                # BR_WORKSHOP_INSUFFICIENT_MAPS এলে অন্য endpoint/payload চেষ্টা করব
+                if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
+                    account_bot.log(f"[WORKSHOP_ERR] {ep} {pname} -> trying next...")
+                    continue
+            else:
+                last_error = f"{ep} HTTP {resp.status_code}"
+
+    return False, last_error
 
 
 def follow_one(acc, target_id, cfg):
@@ -275,7 +319,7 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
             )
 
         _update_job(job_id, message="Activating & Following...")
-        workers = min(max(1, len(accs)), 5)
+        workers = min(max(1, len(accs)), 3)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
             futs = {
@@ -331,7 +375,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     text-transform:uppercase;color:#05060a;background:linear-gradient(90deg,#00f0ff,#ff3df0);
     border:none;border-radius:12px;cursor:pointer}
   .btn:disabled{opacity:.55;cursor:not-allowed}
-  .status{margin-top:16px;min-height:22px;font-size:13px;text-align:center;color:#7fdfff}
+  .status{margin-top:16px;min-height:22px;font-size:13px;text-align:center;color:#7fdfff;word-break:break-word}
   .ok{color:#4dffb0}.err{color:#ff5d7a}
   .spinner{display:inline-block;width:14px;height:14px;border:2px solid rgba(0,240,255,.3);
     border-top-color:#00f0ff;border-radius:50%;vertical-align:middle;margin-right:6px;
@@ -368,7 +412,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <label>Target UID & Count</label>
   <div class="row">
     <div><input id="uid" type="text" inputmode="numeric" placeholder="Target UID"></div>
-    <div style="flex:0 0 105px"><input id="targets" type="number" min="1" value="2"></div>
+    <div style="flex:0 0 105px"><input id="targets" type="number" min="1" value="1"></div>
   </div>
 
   <label>Account Name Prefix</label>
