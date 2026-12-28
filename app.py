@@ -78,7 +78,7 @@ def parse_follow_response(data: bytes):
 
     try:
         d = decode_protobuf(data, raw_fields=set())
-        account_bot.log(f"[FOLLOW_DECODED] {d}")
+        account_bot.log(f"[DECODED] {d}")
 
         if FOLLOW_RES_SUCCESS_FIELD in d:
             val = d[FOLLOW_RES_SUCCESS_FIELD]
@@ -89,7 +89,7 @@ def parse_follow_response(data: bytes):
             return False, f"rejected_field1={val}"
 
         if 2 in d:
-            return False, f"error_field2={d.get(2)}"
+            return False, f"error_field2={d.get(2)} text={d.get(5, '')}"
 
         return False, f"unknown_response={d}"
     except Exception as e:
@@ -188,8 +188,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     except Exception as e:
         account_bot.log(f"[NEWBIE_WARN] {e}")
 
-    # 7) /Follow
-    encrypted = encrypt_payload(build_target_req(target_id))
+    # Headers
     headers = {
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*",
@@ -202,32 +201,54 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
         "X-Unity-Version": "2018.4.12f1",
     }
 
-    url = f"{server_url.rstrip('/')}/Follow"
+    encrypted = encrypt_payload(build_target_req(target_id))
+
+    # 7a) Try /Follow
     try:
-        resp = requests.post(url, headers=headers, data=encrypted, timeout=20)
-    except Exception as e:
-        return False, f"Network: {e}"
-
-    hex_body = resp.content.hex()
-    account_bot.log(
-        f"[FOLLOW_HTTP] uid={uid} target={target_id} "
-        f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
-    )
-
-    if resp.status_code != 200:
-        return False, f"HTTP {resp.status_code}"
-
-    ok, msg = parse_follow_response(resp.content)
-    if ok:
-        return True, "Success"
-
-    if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
-        return False, (
-            "BR_WORKSHOP_INSUFFICIENT_MAPS — টার্গেট UID সম্ভবত Craftland/Workshop "
-            "ক্রিয়েটর নয় বা ওই টার্গেটে ফলো করা যাচ্ছে না। সাধারণ প্লেয়ার UID দিয়ে টেস্ট করুন।"
+        r1 = requests.post(
+            f"{server_url.rstrip('/')}/Follow",
+            headers=headers,
+            data=encrypted,
+            timeout=20,
         )
+        hex1 = r1.content.hex()
+        account_bot.log(
+            f"[FOLLOW_TRY] uid={uid} target={target_id} status={r1.status_code} "
+            f"len={len(r1.content)} hex={hex1[:160]}"
+        )
+        if r1.status_code == 200:
+            ok, msg = parse_follow_response(r1.content)
+            if ok:
+                return True, "Follow Success"
+            if "BR_WORKSHOP_INSUFFICIENT_MAPS" not in str(msg):
+                return False, f"Follow failed: {msg}"
+            account_bot.log(
+                f"[FOLLOW_FALLBACK] uid={uid} got BR_WORKSHOP_INSUFFICIENT_MAPS -> trying /AddFriend"
+            )
+    except Exception as e:
+        account_bot.log(f"[FOLLOW_ERR] uid={uid} {e}")
 
-    return False, msg
+    # 7b) Fallback: /AddFriend
+    try:
+        r2 = requests.post(
+            f"{server_url.rstrip('/')}/AddFriend",
+            headers=headers,
+            data=encrypted,
+            timeout=20,
+        )
+        hex2 = r2.content.hex()
+        account_bot.log(
+            f"[ADDFRIEND_HTTP] uid={uid} target={target_id} status={r2.status_code} "
+            f"len={len(r2.content)} hex={hex2[:160]}"
+        )
+        if r2.status_code == 200:
+            ok, msg = parse_follow_response(r2.content)
+            if ok:
+                return True, "AddFriend Success"
+            return False, f"AddFriend rejected: {msg}"
+        return False, f"AddFriend HTTP {r2.status_code}"
+    except Exception as e:
+        return False, f"AddFriend error: {e}"
 
 
 def follow_one(acc, target_id, cfg):
@@ -307,7 +328,7 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
                     )
                     JOBS[job_id]["message"] = (
                         f"Followed {JOBS[job_id]['followed']}/{len(accs)} "
-                        f"(failed {JOBS[job_id]['failed']})"
+                        f"(failed {JOBS[job_id]['failed']}) - {msg}"
                     )
 
         _update_job(job_id, done=True, status="finished", message="Completed")
