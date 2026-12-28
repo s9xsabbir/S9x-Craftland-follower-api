@@ -13,11 +13,14 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from flask import Flask, Response, jsonify, request
 
+# aiohttp যেন HTTP_PROXY / HTTPS_PROXY env ব্যবহার করে
 try:
     _orig_aio_init = aiohttp.ClientSession.__init__
+
     def _patched_aio_init(self, *args, **kwargs):
         kwargs.setdefault("trust_env", True)
         return _orig_aio_init(self, *args, **kwargs)
+
     aiohttp.ClientSession.__init__ = _patched_aio_init
 except Exception:
     pass
@@ -44,7 +47,9 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
-CONNECT_BASE = os.environ.get("GARENA_CONNECT_URL", "https://100067.connect.garena.com").rstrip("/")
+CONNECT_BASE = os.environ.get(
+    "GARENA_CONNECT_URL", "https://100067.connect.garena.com"
+).rstrip("/")
 
 
 def get_config(region):
@@ -70,9 +75,11 @@ def parse_follow_response(data: bytes):
     """
     if not data:
         return False, "empty_response"
+
     try:
         d = decode_protobuf(data, raw_fields=set())
         account_bot.log(f"[FOLLOW_DECODED] {d}")
+
         if FOLLOW_RES_SUCCESS_FIELD in d:
             val = d[FOLLOW_RES_SUCCESS_FIELD]
             if isinstance(val, list):
@@ -80,8 +87,10 @@ def parse_follow_response(data: bytes):
             if val in (1, True, b"\x01", "1"):
                 return True, "Success"
             return False, f"rejected_field1={val}"
+
         if 2 in d:
             return False, f"error_field2={d.get(2)}"
+
         return False, f"unknown_response={d}"
     except Exception as e:
         return False, f"decode_error={e}"
@@ -91,6 +100,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     uid = str(acc.get("uid") or "").strip()
     password = str(acc.get("password") or "").strip()
     region = (acc.get("region") or "BD").upper()
+
     if not uid or not password:
         return False, "missing uid/password"
 
@@ -101,24 +111,31 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not access_token or not open_id:
         return False, "token:grant failed"
 
-    # 2) MajorRegister (ignore if already registered)
+    # 2) MajorRegister (already registered হলে 400 আসবে — উপেক্ষা করুন)
     gc = account_bot.GarenaClient()
     lang = account_bot.Config.REGION_LANG.get(region, "en")
     try:
         gc.major_register(
-            cfg["release"], access_token, open_id,
-            "S9X", cfg["app_version"], cfg["login_url"], lang
+            cfg["release"],
+            access_token,
+            open_id,
+            "S9X",
+            cfg["app_version"],
+            cfg["login_url"],
+            lang,
         )
     except Exception as e:
         account_bot.log(f"[MREG_WARN] uid={uid} {e}")
 
-    # 3) Get payloads (major + login_data)
+    # 3) payloads + MajorLogin
     mp, lp = await DArK_MaJoR.get_payload(
-        access_token, open_id, platform,
-        cfg["app_version"], cfg["field_106"], cfg["vercfg_sign"]
+        access_token,
+        open_id,
+        platform,
+        cfg["app_version"],
+        cfg["field_106"],
+        cfg["vercfg_sign"],
     )
-
-    # 4) MajorLogin
     d = await DArK_MaJoR.major_login(mp, cfg["login_url"], cfg["release"])
     if not d or not d.get(8):
         return False, "MajorLogin failed"
@@ -126,16 +143,21 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     jwt = d.get(8)
     server_url = d.get(10)
 
-    # 5) If server_url missing -> ChooseRegion -> MajorLogin again
+    # 4) server_url না থাকলে ChooseRegion -> আবার MajorLogin
     if not server_url:
         account_bot.log(f"[REGION] uid={uid} no server_url, ChooseRegion={region}")
         try:
             gc.choose_region(region, jwt, cfg["login_url"], cfg["release"])
         except Exception as e:
             account_bot.log(f"[CHREG_WARN] {e}")
+
         mp, lp = await DArK_MaJoR.get_payload(
-            access_token, open_id, platform,
-            cfg["app_version"], cfg["field_106"], cfg["vercfg_sign"]
+            access_token,
+            open_id,
+            platform,
+            cfg["app_version"],
+            cfg["field_106"],
+            cfg["vercfg_sign"],
         )
         d = await DArK_MaJoR.major_login(mp, cfg["login_url"], cfg["release"])
         if not d or not d.get(8):
@@ -149,7 +171,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not server_url.startswith(("http://", "https://")):
         server_url = "https://" + server_url
 
-    # 6) GetLoginData (critical for activating session on game server)
+    # 5) GetLoginData (গেম সার্ভারে সেশন অ্যাক্টিভ করতে জরুরি)
     try:
         ld = await DArK_MaJoR.get_login_data(lp, jwt, server_url, cfg["release"])
         account_bot.log(f"[GETLOGIN] uid={uid} url={server_url} ok={bool(ld)}")
@@ -158,15 +180,16 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     except Exception as e:
         return False, f"GetLoginData err={e}"
 
-    # 7) ChooseNewbieChoice
+    # 6) ChooseNewbieChoice
     try:
-        gc.choose_newbie_choice(access_token, jwt, cfg["login_url"], cfg["release"])
+        gc.choose_newbie_choice(
+            access_token, jwt, cfg["login_url"], cfg["release"]
+        )
     except Exception as e:
         account_bot.log(f"[NEWBIE_WARN] {e}")
 
-    # 8) /Follow
+    # 7) /Follow
     encrypted = encrypt_payload(build_target_req(target_id))
-    url = f"{server_url.rstrip('/')}/Follow"
     headers = {
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*",
@@ -178,18 +201,33 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
         "Content-Type": "application/x-www-form-urlencoded",
         "X-Unity-Version": "2018.4.12f1",
     }
+
+    url = f"{server_url.rstrip('/')}/Follow"
     try:
         resp = requests.post(url, headers=headers, data=encrypted, timeout=20)
     except Exception as e:
         return False, f"Network: {e}"
 
     hex_body = resp.content.hex()
-    account_bot.log(f"[FOLLOW_HTTP] uid={uid} target={target_id} status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}")
+    account_bot.log(
+        f"[FOLLOW_HTTP] uid={uid} target={target_id} "
+        f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
+    )
+
     if resp.status_code != 200:
         return False, f"HTTP {resp.status_code}"
 
     ok, msg = parse_follow_response(resp.content)
-    return ok, msg
+    if ok:
+        return True, "Success"
+
+    if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
+        return False, (
+            "BR_WORKSHOP_INSUFFICIENT_MAPS — টার্গেট UID সম্ভবত Craftland/Workshop "
+            "ক্রিয়েটর নয় বা ওই টার্গেটে ফলো করা যাচ্ছে না। সাধারণ প্লেয়ার UID দিয়ে টেস্ট করুন।"
+        )
+
+    return False, msg
 
 
 def follow_one(acc, target_id, cfg):
@@ -213,25 +251,44 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
         if mode == "existing":
             accs = account_bot.load_existing_accounts()[:desired]
             if not accs:
-                _update_job(job_id, done=True, status="failed",
-                            message="ACCOUNT/anamul_account.json-এ কোনো অ্যাকাউন্ট নেই।")
+                _update_job(
+                    job_id,
+                    done=True,
+                    status="failed",
+                    message="ACCOUNT/anamul_account.json-এ কোনো অ্যাকাউন্ট নেই।",
+                )
                 return
-            _update_job(job_id, generated=len(accs), message=f"Existing {len(accs)} accounts loaded")
+            _update_job(
+                job_id,
+                generated=len(accs),
+                message=f"Existing {len(accs)} accounts loaded",
+            )
         else:
-            _update_job(job_id, message=f"Calling S9X API for {desired} accounts...")
+            _update_job(
+                job_id, message=f"Calling S9X API for {desired} accounts..."
+            )
             accs = account_bot.fetch_guest_accounts(desired, region, prefix)
             if not accs:
                 _update_job(
-                    job_id, done=True, status="failed",
-                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি।"
+                    job_id,
+                    done=True,
+                    status="failed",
+                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি। API URL/response চেক করুন।",
                 )
                 return
-            _update_job(job_id, generated=len(accs), message=f"API returned {len(accs)} accounts")
+            _update_job(
+                job_id,
+                generated=len(accs),
+                message=f"API returned {len(accs)} accounts",
+            )
 
         _update_job(job_id, message="Activating & Following...")
         workers = min(max(1, len(accs)), 5)
+
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {pool.submit(follow_one, a, target_id, cfg): a for a in accs}
+            futs = {
+                pool.submit(follow_one, a, target_id, cfg): a for a in accs
+            }
             for fut in as_completed(futs):
                 a = futs[fut]
                 try:
@@ -244,9 +301,10 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
                         JOBS[job_id]["followed"] += 1
                     else:
                         JOBS[job_id]["failed"] += 1
-                    JOBS[job_id]["details"].append({
-                        "uid": a.get("uid"), "ok": ok, "message": msg
-                    })
+
+                    JOBS[job_id]["details"].append(
+                        {"uid": a.get("uid"), "ok": ok, "message": msg}
+                    )
                     JOBS[job_id]["message"] = (
                         f"Followed {JOBS[job_id]['followed']}/{len(accs)} "
                         f"(failed {JOBS[job_id]['failed']})"
@@ -333,12 +391,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const btn = document.getElementById("sendBtn");
   const statusEl = document.getElementById("status");
   let timer = null;
+
   function setStatus(msg, cls){
     statusEl.className = "status" + (cls ? " " + cls : "");
     statusEl.innerHTML = msg;
   }
+
   btn.addEventListener("click", async function(){
     if (timer) clearInterval(timer);
+
     const uid = document.getElementById("uid").value.trim();
     const region = document.getElementById("region").value;
     const targets = parseInt(document.getElementById("targets").value, 10);
@@ -355,17 +416,25 @@ HTML_PAGE = r"""<!DOCTYPE html>
       const r = await fetch(`/api/auto?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}&prefix=${encodeURIComponent(prefix)}&mode=${encodeURIComponent(mode)}`);
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || r.status);
+
       const jobId = d.job_id;
+
       timer = setInterval(async () => {
         try {
           const sr = await fetch(`/api/status/${jobId}`);
           const sd = await sr.json();
+
           setStatus(`⏳ Generated: ${sd.generated || 0} | Followed: ${sd.followed || 0} | Failed: ${sd.failed || 0}<br>${sd.message || ""}`);
+
           if (sd.done) {
             clearInterval(timer);
             btn.disabled = false;
-            if (sd.status === "failed") setStatus(`❌ ${sd.message || "Failed"}`, "err");
-            else setStatus(`✔ Generated: ${sd.generated} | Followed: ${sd.followed} | Failed: ${sd.failed}`, "ok");
+
+            if (sd.status === "failed") {
+              setStatus(`❌ ${sd.message || "Failed"}`, "err");
+            } else {
+              setStatus(`✔ Generated: ${sd.generated} | Followed: ${sd.followed} | Failed: ${sd.failed}`, "ok");
+            }
           }
         } catch (e) {
           clearInterval(timer);
@@ -373,6 +442,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
           setStatus("Polling error: " + e.message, "err");
         }
       }, 1500);
+
     } catch (e) {
       btn.disabled = false;
       setStatus("Error: " + e.message, "err");
@@ -398,6 +468,7 @@ def api_auto():
         region = (request.args.get("region") or "BD").upper()
         prefix = request.args.get("prefix") or "S9X"
         mode = request.args.get("mode") or "api"
+
         if target_id <= 0 or desired <= 0:
             raise ValueError
     except ValueError:
@@ -426,6 +497,7 @@ def api_auto():
         args=(job_id, target_id, desired, region, prefix, mode),
         daemon=True,
     ).start()
+
     return jsonify({"job_id": job_id})
 
 
