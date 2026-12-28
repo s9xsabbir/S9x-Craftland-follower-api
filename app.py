@@ -15,11 +15,9 @@ from flask import Flask, Response, jsonify, request
 
 try:
     _orig_aio_init = aiohttp.ClientSession.__init__
-
     def _patched_aio_init(self, *args, **kwargs):
         kwargs.setdefault("trust_env", True)
         return _orig_aio_init(self, *args, **kwargs)
-
     aiohttp.ClientSession.__init__ = _patched_aio_init
 except Exception:
     pass
@@ -46,72 +44,52 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
-CONNECT_BASE = os.environ.get(
-    "GARENA_CONNECT_URL", "https://100067.connect.garena.com"
-).rstrip("/")
+CONNECT_BASE = os.environ.get("GARENA_CONNECT_URL", "https://100067.connect.garena.com").rstrip("/")
 
-# সম্ভাব্য Craftland Follow এন্ডপয়েন্টগুলো
-CANDIDATE_ENDPOINTS = [
-    "/Follow",
-    "/FollowCraftlandCreator",
-    "/WorkshopFollow",
-    "/CraftlandFollow",
-    "/FollowCreator",
-    "/Workshop/Follow",
-    "/FollowProfile",
-    "/FollowUser",
-    "/FollowWorkshopCreator",
-]
-
+CANDIDATE_ENDPOINTS = ["/Follow", "/FollowCraftlandCreator", "/WorkshopFollow", "/CraftlandFollow", "/FollowProfile", "/FollowUser"]
 
 def get_config(region):
     return REGION_CONFIG.get((region or "ind").lower(), DEFAULT_CONFIG)
-
 
 def encrypt_payload(data: bytes) -> bytes:
     cipher = AES.new(KEY, AES.MODE_CBC, IV)
     return cipher.encrypt(pad(data, AES.block_size))
 
-
-def build_candidate_payloads(target_id: int):
+def build_candidate_payloads(target_id: int, source_account_id: str, source_uid: str):
     tid = int(target_id)
-    return [
-        ("field1_int", create_proto({1: tid})),
-        ("field1_2_int", create_proto({1: tid, 2: 1})),
-        ("field2_int", create_proto({2: tid})),
-        ("field1_str", create_proto({1: str(tid)})),
-        ("nested_1_1", create_proto({1: {1: tid}})),
-    ]
+    sid = int(source_account_id) if str(source_account_id).isdigit() else 0
+    suid = int(source_uid) if str(source_uid).isdigit() else 0
 
+    return [
+        ("source_target", create_proto({1: sid, 2: tid})),
+        ("uid_target", create_proto({1: suid, 2: tid})),
+        ("target_source", create_proto({1: tid, 2: sid})),
+        ("nested_source_target", create_proto({1: {1: sid}, 2: {1: tid}})),
+        ("nested_target_only", create_proto({1: {1: tid}})),
+        ("account_id_1_target_2", create_proto({1: sid, 2: tid, 3: 1})),
+        ("uid_1_target_2_flag", create_proto({1: suid, 2: tid, 3: 1})),
+        ("target_1_flag_2", create_proto({1: tid, 2: 1, 3: sid})),
+        ("field1_target_field2_sid", create_proto({1: tid, 2: sid})),
+    ]
 
 def parse_response_strict(data: bytes):
     if not data:
         return False, "empty_response"
-
     try:
         d = decode_protobuf(data, raw_fields=set())
         account_bot.log(f"[DECODED] {d}")
-
-        # সফল হলে field 1 = 1 বা True আসে
         if FOLLOW_RES_SUCCESS_FIELD in d:
             val = d[FOLLOW_RES_SUCCESS_FIELD]
             if isinstance(val, list):
                 val = val[0] if val else None
             if val in (1, True, b"\x01", "1"):
                 return True, "Success"
-            # field 1 থাকলেও error text থাকতে পারে
-            if 5 in d:
-                return False, f"field5={d.get(5)}"
             return False, f"rejected_field1={val}"
-
-        # error response
         if 2 in d or 5 in d:
             return False, f"code={d.get(2)} sub={d.get(3)} msg={d.get(5)}"
-
         return False, f"unknown_response={d}"
     except Exception as e:
         return False, f"decode_error={e}"
-
 
 async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[str, str]):
     uid = str(acc.get("uid") or "").strip()
@@ -121,65 +99,37 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not uid or not password:
         return False, "missing uid/password"
 
-    # 1) token:grant
-    access_token, open_id, platform = await DArK_MaJoR.token_grant(
-        uid, password, CONNECT_BASE, cfg["app_version"]
-    )
+    access_token, open_id, platform = await DArK_MaJoR.token_grant(uid, password, CONNECT_BASE, cfg["app_version"])
     if not access_token or not open_id:
         return False, "token:grant failed"
 
-    # 2) MajorRegister (already registered হলে 400 আসবে — ignore)
     gc = account_bot.GarenaClient()
     lang = account_bot.Config.REGION_LANG.get(region, "en")
     try:
-        gc.major_register(
-            cfg["release"],
-            access_token,
-            open_id,
-            "S9X",
-            cfg["app_version"],
-            cfg["login_url"],
-            lang,
-        )
+        gc.major_register(cfg["release"], access_token, open_id, "S9X", cfg["app_version"], cfg["login_url"], lang)
     except Exception as e:
         account_bot.log(f"[MREG_WARN] uid={uid} {e}")
 
-    # 3) MajorLogin
-    mp, lp = await DArK_MaJoR.get_payload(
-        access_token,
-        open_id,
-        platform,
-        cfg["app_version"],
-        cfg["field_106"],
-        cfg["vercfg_sign"],
-    )
+    mp, lp = await DArK_MaJoR.get_payload(access_token, open_id, platform, cfg["app_version"], cfg["field_106"], cfg["vercfg_sign"])
     d = await DArK_MaJoR.major_login(mp, cfg["login_url"], cfg["release"])
     if not d or not d.get(8):
         return False, "MajorLogin failed"
 
     jwt = d.get(8)
+    account_id = str(d.get(1) or "")
     server_url = d.get(10)
 
-    # 4) server_url না থাকলে ChooseRegion -> আবার MajorLogin
     if not server_url:
-        account_bot.log(f"[REGION] uid={uid} no server_url, ChooseRegion={region}")
         try:
             gc.choose_region(region, jwt, cfg["login_url"], cfg["release"])
-        except Exception as e:
-            account_bot.log(f"[CHREG_WARN] {e}")
-
-        mp, lp = await DArK_MaJoR.get_payload(
-            access_token,
-            open_id,
-            platform,
-            cfg["app_version"],
-            cfg["field_106"],
-            cfg["vercfg_sign"],
-        )
+        except Exception:
+            pass
+        mp, lp = await DArK_MaJoR.get_payload(access_token, open_id, platform, cfg["app_version"], cfg["field_106"], cfg["vercfg_sign"])
         d = await DArK_MaJoR.major_login(mp, cfg["login_url"], cfg["release"])
         if not d or not d.get(8):
             return False, "MajorLogin#2 failed"
         jwt = d.get(8)
+        account_id = str(d.get(1) or "")
         server_url = d.get(10)
 
     if isinstance(server_url, bytes):
@@ -188,24 +138,15 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not server_url.startswith(("http://", "https://")):
         server_url = "https://" + server_url
 
-    # 5) GetLoginData
-    try:
-        ld = await DArK_MaJoR.get_login_data(lp, jwt, server_url, cfg["release"])
-        account_bot.log(f"[GETLOGIN] uid={uid} url={server_url} ok={bool(ld)}")
-        if not ld:
-            return False, "GetLoginData failed"
-    except Exception as e:
-        return False, f"GetLoginData err={e}"
+    ld = await DArK_MaJoR.get_login_data(lp, jwt, server_url, cfg["release"])
+    if not ld:
+        return False, "GetLoginData failed"
 
-    # 6) ChooseNewbieChoice
     try:
-        gc.choose_newbie_choice(
-            access_token, jwt, cfg["login_url"], cfg["release"]
-        )
+        gc.choose_newbie_choice(access_token, jwt, cfg["login_url"], cfg["release"])
     except Exception as e:
         account_bot.log(f"[NEWBIE_WARN] {e}")
 
-    # Headers
     headers = {
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*",
@@ -218,18 +159,12 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
         "X-Unity-Version": "2018.4.12f1",
     }
 
-    payloads = build_candidate_payloads(target_id)
+    payloads = build_candidate_payloads(target_id, account_id, uid)
     last_error = "all_attempts_failed"
 
-    # 7) সব সম্ভাব্য endpoint + payload ট্রাই
     for ep in CANDIDATE_ENDPOINTS:
         url = f"{server_url.rstrip('/')}{ep}"
-
-        # প্রতিটি endpoint-এ প্রথমে সবচেয়ে সম্ভাব্য payload.field1_int দিব,
-        # আর /Follow হলে সব payload ট্রাই করব
-        payloads_to_try = payloads if ep == "/Follow" else payloads[:1]
-
-        for pname, proto_bytes in payloads_to_try:
+        for pname, proto_bytes in payloads:
             encrypted = encrypt_payload(proto_bytes)
             try:
                 resp = requests.post(url, headers=headers, data=encrypted, timeout=15)
@@ -239,10 +174,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
                 continue
 
             hex_body = resp.content.hex()
-            account_bot.log(
-                f"[TRY] ep={ep} payload={pname} uid={uid} target={target_id} "
-                f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
-            )
+            account_bot.log(f"[TRY] ep={ep} payload={pname} uid={uid} target={target_id} status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}")
 
             if resp.status_code == 404:
                 account_bot.log(f"[TRY_404] {ep} not found")
@@ -253,10 +185,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
                 if ok:
                     account_bot.log(f"[SUCCESS_EP] {ep} payload={pname} uid={uid} target={target_id}")
                     return True, f"Success via {ep} ({pname})"
-
                 last_error = f"{ep} ({pname}) -> {msg}"
-
-                # BR_WORKSHOP_INSUFFICIENT_MAPS এলে অন্য endpoint/payload চেষ্টা করব
                 if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
                     account_bot.log(f"[WORKSHOP_ERR] {ep} {pname} -> trying next...")
                     continue
@@ -265,19 +194,16 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
 
     return False, last_error
 
-
 def follow_one(acc, target_id, cfg):
     try:
         return asyncio.run(_activate_and_follow(acc, target_id, cfg))
     except Exception as e:
         return False, str(e)
 
-
 def _update_job(job_id: str, **kwargs):
     with JOBS_LOCK:
         if job_id in JOBS:
             JOBS[job_id].update(kwargs)
-
 
 def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix: str, mode: str):
     try:
@@ -287,44 +213,22 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
         if mode == "existing":
             accs = account_bot.load_existing_accounts()[:desired]
             if not accs:
-                _update_job(
-                    job_id,
-                    done=True,
-                    status="failed",
-                    message="ACCOUNT/anamul_account.json-এ কোনো অ্যাকাউন্ট নেই।",
-                )
+                _update_job(job_id, done=True, status="failed", message="ACCOUNT/anamul_account.json-এ কোনো অ্যাকাউন্ট নেই।")
                 return
-            _update_job(
-                job_id,
-                generated=len(accs),
-                message=f"Existing {len(accs)} accounts loaded",
-            )
+            _update_job(job_id, generated=len(accs), message=f"Existing {len(accs)} accounts loaded")
         else:
-            _update_job(
-                job_id, message=f"Calling S9X API for {desired} accounts..."
-            )
+            _update_job(job_id, message=f"Calling S9X API for {desired} accounts...")
             accs = account_bot.fetch_guest_accounts(desired, region, prefix)
             if not accs:
-                _update_job(
-                    job_id,
-                    done=True,
-                    status="failed",
-                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি।",
-                )
+                _update_job(job_id, done=True, status="failed", message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি।")
                 return
-            _update_job(
-                job_id,
-                generated=len(accs),
-                message=f"API returned {len(accs)} accounts",
-            )
+            _update_job(job_id, generated=len(accs), message=f"API returned {len(accs)} accounts")
 
         _update_job(job_id, message="Activating & Following...")
         workers = min(max(1, len(accs)), 3)
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = {
-                pool.submit(follow_one, a, target_id, cfg): a for a in accs
-            }
+            futs = {pool.submit(follow_one, a, target_id, cfg): a for a in accs}
             for fut in as_completed(futs):
                 a = futs[fut]
                 try:
@@ -337,19 +241,12 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
                         JOBS[job_id]["followed"] += 1
                     else:
                         JOBS[job_id]["failed"] += 1
-
-                    JOBS[job_id]["details"].append(
-                        {"uid": a.get("uid"), "ok": ok, "message": msg}
-                    )
-                    JOBS[job_id]["message"] = (
-                        f"Followed {JOBS[job_id]['followed']}/{len(accs)} "
-                        f"(failed {JOBS[job_id]['failed']}) - {msg}"
-                    )
+                    JOBS[job_id]["details"].append({"uid": a.get("uid"), "ok": ok, "message": msg})
+                    JOBS[job_id]["message"] = f"Followed {JOBS[job_id]['followed']}/{len(accs)} (failed {JOBS[job_id]['failed']}) - {msg}"
 
         _update_job(job_id, done=True, status="finished", message="Completed")
     except Exception as e:
         _update_job(job_id, done=True, status="failed", message=str(e))
-
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
@@ -490,11 +387,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </html>
 """
 
-
 @app.route("/")
 def index():
     return Response(HTML_PAGE, mimetype="text/html")
-
 
 @app.route("/api/auto", methods=["GET"])
 def api_auto():
@@ -528,14 +423,8 @@ def api_auto():
             "details": [],
         }
 
-    threading.Thread(
-        target=run_auto_job,
-        args=(job_id, target_id, desired, region, prefix, mode),
-        daemon=True,
-    ).start()
-
+    threading.Thread(target=run_auto_job, args=(job_id, target_id, desired, region, prefix, mode), daemon=True).start()
     return jsonify({"job_id": job_id})
-
 
 @app.route("/api/status/<job_id>", methods=["GET"])
 def api_status(job_id):
@@ -545,11 +434,9 @@ def api_status(job_id):
             return jsonify({"error": "job not found"}), 404
         return jsonify(job)
 
-
 @app.route("/health", methods=["GET"])
 def health():
     return jsonify({"status": "ok"})
-
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
