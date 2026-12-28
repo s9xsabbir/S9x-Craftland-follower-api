@@ -41,7 +41,6 @@ ACCOUNTS_DIR = os.path.join(CURRENT_DIR, "ACCOUNT")
 ACCOUNTS_FILE = os.path.join(ACCOUNTS_DIR, "anamul_account.json")
 ACCOUNTS_TXT = os.path.join(ACCOUNTS_DIR, "anamul_account.txt")
 
-# আপনার দেওয়া S9X গেস্ট জেনারেটর API
 S9X_GEN_API = os.environ.get(
     "S9X_GEN_API",
     "https://s9x-ff-guist-genaretor-v5-api.vercel.app"
@@ -264,14 +263,22 @@ def _extract_accounts(j: Any) -> List[Any]:
     if isinstance(j, list):
         return j
     if isinstance(j, dict):
-        for key in ("accounts", "data", "result", "results", "list"):
+        if ("uid" in j or "user_id" in j or "id" in j) and (
+            "password" in j or "pass" in j or "pwd" in j
+        ):
+            return [j]
+        for key in ("accounts", "account", "data", "result", "results", "list"):
             v = j.get(key)
             if isinstance(v, list):
                 return v
             if isinstance(v, dict):
-                for k2 in ("accounts", "list", "result"):
+                if ("uid" in v or "user_id" in v) and ("password" in v or "pass" in v):
+                    return [v]
+                for k2 in ("accounts", "list", "result", "account"):
                     if isinstance(v.get(k2), list):
                         return v[k2]
+                    if isinstance(v.get(k2), dict):
+                        return [v[k2]]
     return []
 
 
@@ -294,7 +301,6 @@ def _normalize_account(item: Any, region: str) -> Optional[Dict[str, Any]]:
                             "platform": 4,
                         }
         return None
-
     if isinstance(item, dict):
         uid = item.get("uid") or item.get("user_id") or item.get("account_id") or item.get("id")
         pwd = item.get("password") or item.get("pass") or item.get("pwd")
@@ -313,10 +319,6 @@ def _normalize_account(item: Any, region: str) -> Optional[Dict[str, Any]]:
 
 
 def fetch_guest_accounts(count: int = 1, region: str = "BD", prefix: str = "S9X") -> List[Dict[str, Any]]:
-    """
-    আপনার S9X API থেকে গেস্ট অ্যাকাউন্ট আনে।
-    GET /gen?region=BD&count=1&prefix=S9X
-    """
     url = f"{S9X_GEN_API}/gen"
     params = {"region": region.upper(), "count": int(count)}
     if prefix:
@@ -339,7 +341,7 @@ def fetch_guest_accounts(count: int = 1, region: str = "BD", prefix: str = "S9X"
                 if out:
                     log(f"[API_OK] {len(out)} accounts fetched")
                     return out
-                log(f"[API_EMPTY] raw={str(j)[:300]}")
+                log(f"[API_EMPTY] raw={str(j)[:400]}")
             else:
                 log(f"[API_HTTP_{r.status_code}] {r.text[:200]}")
         except Exception as e:
@@ -352,6 +354,23 @@ class GarenaClient:
     def __init__(self, session: Optional[requests.Session] = None):
         self.session = session or requests.Session()
         self.session.trust_env = True
+
+    @staticmethod
+    def _unity_headers(host_hdr: str, rver: str, auth_token: str = "") -> Dict[str, str]:
+        hdrs = {
+            "Host": host_hdr,
+            "Accept": "*/*",
+            "Accept-Encoding": "deflate, gzip",
+            "Content-Type": "application/x-www-form-urlencoded",
+            "ReleaseVersion": rver,
+            "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
+            "X-GA": "v1 1",
+            "X-GA-SV": str(int(time.time())),
+            "X-Unity-Version": Config.UNITY_VERSION,
+        }
+        if auth_token:
+            hdrs["Authorization"] = f"Bearer {auth_token}"
+        return hdrs
 
     def major_register(self, release_v: str, access_token: str, open_id: str,
                        prefix: str, game_version: str, login_url: str, lang: str = "en") -> Optional[str]:
@@ -372,23 +391,48 @@ class GarenaClient:
             proto = create_proto(fields)
             cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
             payload = cipher.encrypt(pad(proto, AES.block_size))
-            headers = {
-                "Host": host,
-                "Accept": "*/*",
-                "Accept-Encoding": "deflate, gzip",
-                "Content-Type": "application/x-www-form-urlencoded",
-                "ReleaseVersion": release_v,
-                "User-Agent": f"UnityPlayer/{Config.UNITY_VERSION} (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
-                "X-GA": "v1 1",
-                "X-GA-SV": str(int(time.time())),
-                "X-Unity-Version": Config.UNITY_VERSION,
-            }
+            hdrs = self._unity_headers(host, release_v)
             try:
                 with httpx.Client(verify=False, follow_redirects=True, trust_env=True) as hx:
-                    r = hx.post(url, headers=headers, content=payload, timeout=12.0)
+                    r = hx.post(url, headers=hdrs, content=payload, timeout=12.0)
                 log(f"[MREG] {cand} HTTP {r.status_code}")
                 if r.status_code == 200:
                     return cand
             except Exception as e:
                 log(f"[MREG_ERR] {e}")
         return None
+
+    def choose_region(self, region: str, jwt_token: str, login_url: str, release_v: str) -> bool:
+        base = login_url.rstrip("/")
+        url = f"{base}/ChooseRegion"
+        host = base.replace("https://", "").replace("http://", "").split("/")[0]
+        proto = create_proto({1: region.upper()})
+        cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
+        payload = cipher.encrypt(pad(proto, AES.block_size))
+        hdrs = self._unity_headers(host, release_v, jwt_token)
+        try:
+            with httpx.Client(verify=False, follow_redirects=True, trust_env=True) as hx:
+                r = hx.post(url, headers=hdrs, content=payload, timeout=8.0)
+            log(f"[CHREG] HTTP {r.status_code}")
+            return r.status_code == 200
+        except Exception as e:
+            log(f"[CHREG_ERR] {e}")
+            return False
+
+    def choose_newbie_choice(self, access_token: str, jwt_token: str, login_url: str, release_v: str) -> bool:
+        auth = jwt_token or access_token
+        base = login_url.rstrip("/")
+        url = f"{base}/ChooseNewbieChoice"
+        host = base.replace("https://", "").replace("http://", "").split("/")[0]
+        proto = create_proto({1: 1, 2: 1, 3: 1})
+        cipher = AES.new(Config.AES_KEY, AES.MODE_CBC, Config.AES_IV)
+        payload = cipher.encrypt(pad(proto, AES.block_size))
+        hdrs = self._unity_headers(host, release_v, auth)
+        try:
+            with httpx.Client(verify=False, follow_redirects=True, trust_env=True) as hx:
+                r = hx.post(url, headers=hdrs, content=payload, timeout=8.0)
+            log(f"[NEWBIE] HTTP {r.status_code}")
+            return r.status_code == 200
+        except Exception as e:
+            log(f"[NEWBIE_ERR] {e}")
+            return False
