@@ -13,7 +13,6 @@ from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from flask import Flask, Response, jsonify, request
 
-# aiohttp যেন HTTP_PROXY / HTTPS_PROXY env ব্যবহার করে
 try:
     _orig_aio_init = aiohttp.ClientSession.__init__
 
@@ -66,13 +65,6 @@ def build_target_req(target_id: int) -> bytes:
 
 
 def parse_follow_response(data: bytes):
-    """
-    Strict response parser:
-    - empty -> False
-    - field 1 truthy -> True
-    - field 2 present -> False (error code)
-    - otherwise -> False
-    """
     if not data:
         return False, "empty_response"
 
@@ -111,7 +103,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not access_token or not open_id:
         return False, "token:grant failed"
 
-    # 2) MajorRegister (already registered হলে 400 আসবে — উপেক্ষা করুন)
+    # 2) MajorRegister (400 হলে উপেক্ষা করুন)
     gc = account_bot.GarenaClient()
     lang = account_bot.Config.REGION_LANG.get(region, "en")
     try:
@@ -127,7 +119,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     except Exception as e:
         account_bot.log(f"[MREG_WARN] uid={uid} {e}")
 
-    # 3) payloads + MajorLogin
+    # 3) MajorLogin
     mp, lp = await DArK_MaJoR.get_payload(
         access_token,
         open_id,
@@ -171,7 +163,7 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     if not server_url.startswith(("http://", "https://")):
         server_url = "https://" + server_url
 
-    # 5) GetLoginData (গেম সার্ভারে সেশন অ্যাক্টিভ করতে জরুরি)
+    # 5) GetLoginData
     try:
         ld = await DArK_MaJoR.get_login_data(lp, jwt, server_url, cfg["release"])
         account_bot.log(f"[GETLOGIN] uid={uid} url={server_url} ok={bool(ld)}")
@@ -188,7 +180,8 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
     except Exception as e:
         account_bot.log(f"[NEWBIE_WARN] {e}")
 
-    # Headers
+    # 7) /Follow রিকোয়েস্ট
+    encrypted = encrypt_payload(build_target_req(target_id))
     headers = {
         "User-Agent": "UnityPlayer/2018.4.12f1 (UnityWebRequest/1.0, libcurl/8.5.0-DEV)",
         "Accept": "*/*",
@@ -201,54 +194,32 @@ async def _activate_and_follow(acc: Dict[str, Any], target_id: int, cfg: Dict[st
         "X-Unity-Version": "2018.4.12f1",
     }
 
-    encrypted = encrypt_payload(build_target_req(target_id))
-
-    # 7a) Try /Follow
+    url = f"{server_url.rstrip('/')}/Follow"
     try:
-        r1 = requests.post(
-            f"{server_url.rstrip('/')}/Follow",
-            headers=headers,
-            data=encrypted,
-            timeout=20,
-        )
-        hex1 = r1.content.hex()
-        account_bot.log(
-            f"[FOLLOW_TRY] uid={uid} target={target_id} status={r1.status_code} "
-            f"len={len(r1.content)} hex={hex1[:160]}"
-        )
-        if r1.status_code == 200:
-            ok, msg = parse_follow_response(r1.content)
-            if ok:
-                return True, "Follow Success"
-            if "BR_WORKSHOP_INSUFFICIENT_MAPS" not in str(msg):
-                return False, f"Follow failed: {msg}"
-            account_bot.log(
-                f"[FOLLOW_FALLBACK] uid={uid} got BR_WORKSHOP_INSUFFICIENT_MAPS -> trying /AddFriend"
-            )
+        resp = requests.post(url, headers=headers, data=encrypted, timeout=20)
     except Exception as e:
-        account_bot.log(f"[FOLLOW_ERR] uid={uid} {e}")
+        return False, f"Network: {e}"
 
-    # 7b) Fallback: /AddFriend
-    try:
-        r2 = requests.post(
-            f"{server_url.rstrip('/')}/AddFriend",
-            headers=headers,
-            data=encrypted,
-            timeout=20,
+    hex_body = resp.content.hex()
+    account_bot.log(
+        f"[FOLLOW_HTTP] uid={uid} target={target_id} "
+        f"status={resp.status_code} len={len(resp.content)} hex={hex_body[:160]}"
+    )
+
+    if resp.status_code != 200:
+        return False, f"HTTP {resp.status_code}"
+
+    ok, msg = parse_follow_response(resp.content)
+    if ok:
+        return True, "Follow Success"
+
+    if "BR_WORKSHOP_INSUFFICIENT_MAPS" in str(msg):
+        return False, (
+            "BR_WORKSHOP_INSUFFICIENT_MAPS: টার্গেট UID-এর Craftland-এ পর্যাপ্ত ম্যাপ নেই। "
+            "যে প্লেয়ারের অন্তত ৩টি পাবলিশড ম্যাপ আছে এমন UID দিন।"
         )
-        hex2 = r2.content.hex()
-        account_bot.log(
-            f"[ADDFRIEND_HTTP] uid={uid} target={target_id} status={r2.status_code} "
-            f"len={len(r2.content)} hex={hex2[:160]}"
-        )
-        if r2.status_code == 200:
-            ok, msg = parse_follow_response(r2.content)
-            if ok:
-                return True, "AddFriend Success"
-            return False, f"AddFriend rejected: {msg}"
-        return False, f"AddFriend HTTP {r2.status_code}"
-    except Exception as e:
-        return False, f"AddFriend error: {e}"
+
+    return False, f"Follow failed: {msg}"
 
 
 def follow_one(acc, target_id, cfg):
@@ -294,7 +265,7 @@ def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix:
                     job_id,
                     done=True,
                     status="failed",
-                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি। API URL/response চেক করুন।",
+                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি।",
                 )
                 return
             _update_job(
