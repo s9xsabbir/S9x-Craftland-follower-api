@@ -7,10 +7,20 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import Any, Dict
 
+import aiohttp
 import requests
 from Crypto.Cipher import AES
 from Crypto.Util.Padding import pad
 from flask import Flask, Response, jsonify, request
+
+try:
+    _orig_aio_init = aiohttp.ClientSession.__init__
+    def _patched_aio_init(self, *args, **kwargs):
+        kwargs.setdefault("trust_env", True)
+        return _orig_aio_init(self, *args, **kwargs)
+    aiohttp.ClientSession.__init__ = _patched_aio_init
+except Exception:
+    pass
 
 import DArK_MaJoR
 from DArK_MaJoR import create_proto, decode_protobuf
@@ -34,6 +44,7 @@ DEFAULT_CONFIG = {"base_url": "https://clientbp.ppmainecoonghj.com"}
 
 JOBS: Dict[str, Dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
+CONNECT_BASE = os.environ.get("GARENA_CONNECT_URL", "https://100067.connect.garena.com").rstrip("/")
 
 
 def get_config(region):
@@ -62,26 +73,44 @@ def parse_res(data: bytes) -> bool:
         return True
 
 
-async def _fast_follow_async(uid: str, password: str, region: str, target_id: int, cfg: Dict[str, str]):
-    # 1) token grant
-    access_token, open_id, platform = await DArK_MaJoR.token_grant(
-        uid, password, cfg["gop_url"], cfg["app_version"]
-    )
-    if not access_token:
-        access_token, open_id, platform = await DArK_MaJoR.token_grant(
-            uid, password, "https://100067.connect.garena.com", cfg["app_version"]
-        )
-    if not access_token:
-        return False, "token_grant failed"
+async def _follow_one_async(acc: Dict[str, Any], target_id: int, cfg: Dict[str, str]):
+    uid = str(acc.get("uid") or "").strip()
+    password = str(acc.get("password") or "").strip()
+    region = (acc.get("region") or "BD").upper()
+    open_id = acc.get("open_id")
+    access_token = acc.get("access_token")
+    platform = acc.get("platform", 4)
 
-    # 2) major login payload
+    if not uid or not password:
+        return False, "missing uid/password"
+
+    if not (open_id and access_token):
+        access_token, open_id, platform = await DArK_MaJoR.token_grant(
+            uid, password, CONNECT_BASE, cfg["app_version"]
+        )
+    if not access_token or not open_id:
+        return False, "token:grant failed (429/IP block?)"
+
+    # নতুন অ্যাকাউন্টে নিকনেম রেজিস্টার (না হলে MajorLogin ফেল করতে পারে)
+    try:
+        gc = account_bot.GarenaClient()
+        lang = account_bot.Config.REGION_LANG.get(region, "en")
+        nick = gc.major_register(
+            cfg["release"], access_token, open_id,
+            "S9X", cfg["app_version"], cfg["login_url"], lang
+        )
+        if nick:
+            account_bot.log(f"[MREG_OK] uid={uid} nick={nick}")
+    except Exception as e:
+        account_bot.log(f"[MREG_WARN] {e}")
+
     mp, _ = await DArK_MaJoR.get_payload(
         access_token, open_id, platform,
-        cfg["game_version"], cfg["field_106"], cfg["vercfg_sign"]
+        cfg["app_version"], cfg["field_106"], cfg["vercfg_sign"]
     )
     d = await DArK_MaJoR.major_login(mp, cfg["login_url"], cfg["release"])
     if not d or not d.get(8):
-        return False, "major_login failed"
+        return False, "MajorLogin failed"
 
     jwt = d.get(8)
     server_url = d.get(10) or get_config(region)["base_url"]
@@ -91,7 +120,6 @@ async def _fast_follow_async(uid: str, password: str, region: str, target_id: in
     if not server_url.startswith(("http://", "https://")):
         server_url = "https://" + server_url
 
-    # 3) Follow request
     encrypted = encrypt_payload(build_target_req(target_id))
     url = f"{server_url.rstrip('/')}/Follow"
     headers = {
@@ -114,9 +142,9 @@ async def _fast_follow_async(uid: str, password: str, region: str, target_id: in
     return ok, "Success" if ok else "Rejected"
 
 
-def follow_one(uid: str, password: str, region: str, target_id: int, cfg: Dict[str, str]):
+def follow_one(acc, target_id, cfg):
     try:
-        return asyncio.run(_fast_follow_async(uid, password, region, target_id, cfg))
+        return asyncio.run(_follow_one_async(acc, target_id, cfg))
     except Exception as e:
         return False, str(e)
 
@@ -127,49 +155,59 @@ def _update_job(job_id: str, **kwargs):
             JOBS[job_id].update(kwargs)
 
 
-def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix: str):
+def run_auto_job(job_id: str, target_id: int, desired: int, region: str, prefix: str, mode: str):
     try:
         cfg = account_bot.get_dynamic_config(region)
-        workers = min(max(1, desired), 5)
         details = []
 
-        def worker(idx: int):
-            acc = account_bot.AccountGenerator.create_one(
-                region=region, prefix=prefix, active_mode=False
-            )
-            if not acc:
-                return idx, False, None, "Account generation failed"
+        if mode == "existing":
+            accs = account_bot.load_existing_accounts()[:desired]
+            if not accs:
+                _update_job(job_id, done=True, status="failed",
+                            message="ACCOUNT/anamul_account.json-এ কোনো অ্যাকাউন্ট নেই।")
+                return
+            _update_job(job_id, generated=len(accs), message=f"Existing {len(accs)} accounts loaded")
+        else:
+            _update_job(job_id, message=f"Calling S9X API for {desired} accounts...")
+            accs = account_bot.fetch_guest_accounts(desired, region, prefix)
+            if not accs:
+                _update_job(
+                    job_id, done=True, status="failed",
+                    message="S9X API থেকে অ্যাকাউন্ট পাওয়া যায়নি। API URL/response চেক করুন।"
+                )
+                return
+            _update_job(job_id, generated=len(accs), message=f"API returned {len(accs)} accounts")
 
-            _update_job(job_id, generated=JOBS[job_id]["generated"] + 1)
-
-            ok, msg = follow_one(acc["uid"], acc["password"], region, target_id, cfg)
-            return idx, ok, acc["uid"], msg
-
+        _update_job(job_id, message="Following...")
+        workers = min(max(1, len(accs)), 5)
         with ThreadPoolExecutor(max_workers=workers) as pool:
-            futs = [pool.submit(worker, i) for i in range(1, desired + 1)]
+            futs = {
+                pool.submit(follow_one, a, target_id, cfg): a
+                for a in accs
+            }
             for fut in as_completed(futs):
+                a = futs[fut]
                 try:
-                    idx, ok, uid, msg = fut.result()
+                    ok, msg = fut.result()
                 except Exception as e:
-                    _update_job(job_id, failed=JOBS[job_id]["failed"] + 1, message=str(e))
-                    continue
-
+                    ok, msg = False, str(e)
                 with JOBS_LOCK:
-                    if uid:
-                        details.append({"uid": uid, "followed": ok, "message": msg})
                     if ok:
                         JOBS[job_id]["followed"] += 1
-                        JOBS[job_id]["message"] = f"Following... {JOBS[job_id]['followed']}/{desired}"
                     else:
                         JOBS[job_id]["failed"] += 1
-                        JOBS[job_id]["message"] = msg
+                    JOBS[job_id]["details"].append({
+                        "uid": a.get("uid"), "ok": ok, "message": msg
+                    })
+                    JOBS[job_id]["message"] = (
+                        f"Followed {JOBS[job_id]['followed']}/{len(accs)}"
+                    )
 
         _update_job(job_id, done=True, status="finished", message="Completed")
     except Exception as e:
         _update_job(job_id, done=True, status="failed", message=str(e))
 
 
-# ==================== HTML ====================
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en">
 <head>
@@ -206,6 +244,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <div class="card">
   <div class="title">S9X <span>AUTO FLOW</span></div>
 
+  <label>Account Source</label>
+  <select id="mode">
+    <option value="api" selected>S9X API (Auto Generate)</option>
+    <option value="existing">Existing JSON (PC generated)</option>
+  </select>
+
   <label>Select Region</label>
   <select id="region">
     <option value="BD" selected>BD — Bangladesh</option>
@@ -240,46 +284,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
   const btn = document.getElementById("sendBtn");
   const statusEl = document.getElementById("status");
   let timer = null;
-
   function setStatus(msg, cls){
     statusEl.className = "status" + (cls ? " " + cls : "");
     statusEl.innerHTML = msg;
   }
-
   btn.addEventListener("click", async function(){
     if (timer) clearInterval(timer);
     const uid = document.getElementById("uid").value.trim();
     const region = document.getElementById("region").value;
     const targets = parseInt(document.getElementById("targets").value, 10);
     const prefix = document.getElementById("prefix").value.trim() || "S9X";
+    const mode = document.getElementById("mode").value;
 
     if (!uid) { setStatus("UID দিন", "err"); return; }
     if (!targets || targets < 1) { setStatus("Count 1+ হতে হবে", "err"); return; }
 
     btn.disabled = true;
-    setStatus('<span class="spinner"></span>Starting job...');
+    setStatus('<span class="spinner"></span>Starting...');
 
     try {
-      const r = await fetch(`/api/auto?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}&prefix=${encodeURIComponent(prefix)}`);
+      const r = await fetch(`/api/auto?uid=${encodeURIComponent(uid)}&region=${encodeURIComponent(region)}&targets=${targets}&prefix=${encodeURIComponent(prefix)}&mode=${encodeURIComponent(mode)}`);
       const d = await r.json();
       if (!r.ok) throw new Error(d.error || r.status);
       const jobId = d.job_id;
-
       timer = setInterval(async () => {
         try {
           const sr = await fetch(`/api/status/${jobId}`);
           const sd = await sr.json();
-
           setStatus(`⏳ Generated: ${sd.generated || 0} | Followed: ${sd.followed || 0} | Failed: ${sd.failed || 0}<br>${sd.message || ""}`);
-
           if (sd.done) {
             clearInterval(timer);
             btn.disabled = false;
-            if (sd.status === "failed") {
-              setStatus(`❌ ${sd.message || "Failed"}`, "err");
-            } else {
-              setStatus(`✔ Generated: ${sd.generated} | Followed: ${sd.followed} | Failed: ${sd.failed}`, "ok");
-            }
+            if (sd.status === "failed") setStatus(`❌ ${sd.message || "Failed"}`, "err");
+            else setStatus(`✔ Generated: ${sd.generated} | Followed: ${sd.followed} | Failed: ${sd.failed}`, "ok");
           }
         } catch (e) {
           clearInterval(timer);
@@ -311,10 +348,11 @@ def api_auto():
         desired = int(request.args.get("targets") or 0)
         region = (request.args.get("region") or "BD").upper()
         prefix = request.args.get("prefix") or "S9X"
+        mode = request.args.get("mode") or "api"
         if target_id <= 0 or desired <= 0:
             raise ValueError
     except ValueError:
-        return jsonify({"error": "uid and targets must be positive integers"}), 400
+        return jsonify({"error": "uid and targets positive integers"}), 400
 
     job_id = uuid.uuid4().hex[:10]
     with JOBS_LOCK:
@@ -324,6 +362,7 @@ def api_auto():
             "desired": desired,
             "region": region,
             "prefix": prefix,
+            "mode": mode,
             "generated": 0,
             "followed": 0,
             "failed": 0,
@@ -333,12 +372,11 @@ def api_auto():
             "details": [],
         }
 
-    t = threading.Thread(
+    threading.Thread(
         target=run_auto_job,
-        args=(job_id, target_id, desired, region, prefix),
+        args=(job_id, target_id, desired, region, prefix, mode),
         daemon=True,
-    )
-    t.start()
+    ).start()
     return jsonify({"job_id": job_id})
 
 
